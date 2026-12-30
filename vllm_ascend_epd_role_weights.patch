@@ -1,0 +1,81 @@
+--- a/vllm_ascend/worker/model_runner_v1.py
++++ b/vllm_ascend/worker/model_runner_v1.py
+@@ -742,12 +742,21 @@
+     def get_model(self) -> nn.Module:
+         # get raw model out of the aclgraph wrapper.
+         if isinstance(self.model, ACLGraphWrapper):
+             return self.model.unwrap()
+         return self.model
+ 
++    def _skips_language_model(self) -> bool:
++        mm_config = self.vllm_config.model_config.multimodal_config
++        if mm_config is not None and mm_config.mm_encoder_only:
++            return True
++        return bool(getattr(self.get_model(), "language_model_skipped", False))
++
++    def _skips_mm_encoder(self) -> bool:
++        return bool(getattr(self.get_model(), "tower_model_skipped", False))
++
+     def _is_pd_prefill_worker(self) -> bool:
+         return self.is_kv_producer and not self.is_kv_consumer
+ 
+     def _apply_pp_sampled_tokens_from_scheduler_output(
+         self,
+         scheduler_output: "SchedulerOutput",
+@@ -3253,12 +3262,18 @@
+         is_graph_capturing: bool = False,
+         num_active_loras: int = 0,
+         profile_seq_lens: int | None = None,
+         profile_cpp: bool = False,
+         skip_gdn_state_update: bool = False,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        if self._skips_language_model():
++            # The dummy run only covers LM execution, so there is nothing to
++            # profile when the LM is not built (`--mm-encoder-only`, or a pure
++            # EC producer that only produces encoder cache entries).
++            return torch.tensor([]), torch.tensor([])
++
+         # only support eager mode and piecewise graph now
+         assert cudagraph_runtime_mode is None or cudagraph_runtime_mode.valid_runtime_modes()
+         # If cudagraph_mode.decode_mode() == FULL and
+         # cudagraph_mode.separate_routine(). This means that we are using
+         # different graphs and/or modes for mixed prefill-decode batches vs.
+         # uniform decode batches. A uniform decode batch means that all
+@@ -3555,12 +3570,16 @@
+ 
+     @torch.inference_mode()
+     def _dummy_sampler_run(
+         self,
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor:
++        if self._skips_language_model():
++            # No LM, hence no logits to compute.
++            return torch.tensor([])
++
+         output = None
+ 
+         # For profile, have maximum num_reqs and that collectively have
+         # maximum num_tokens.
+         min_tokens_per_req = self.max_num_tokens // self.max_num_reqs
+         num_scheduled_tokens_list = [min_tokens_per_req] * self.max_num_reqs
+--- a/vllm_ascend/ops/fused_moe/fused_moe.py
++++ b/vllm_ascend/ops/fused_moe/fused_moe.py
+@@ -462,13 +462,17 @@
+         # finishes. The upstream loader uses it to place both original and
+         # redundant physical experts. Ascend execution uses self._expert_map,
+         # which maps logical expert IDs to the local physical slots.
+ 
+         self.dynamic_eplb = eplb_config.dynamic_eplb and (self.log2phy is not None)
+         self.multi_stage = False
+-        self.moe_load = torch.zeros(local_num_experts, dtype=torch.int64).npu()
++        # Use an explicit device: this constructor also runs inside the
++        # `torch.device("meta")` context of `no_init_weights`, where the default
++        # device is meta and a later `.npu()` would fail when the model stage is
++        # built for `--mm-encoder-only` or a role that skips the language model.
++        self.moe_load = torch.zeros(local_num_experts, dtype=torch.int64, device="npu")
+         # Only FlashLB consumes a time series of expert loads. Other EPLB
+         # policies (including the default SwiftBalance policy) expect one load
+         # vector per layer and rank. Using the collection interval alone here
+         # adds an unexpected window dimension and produces
+         # [layer, rank, interval, expert] after all-gather.
+         if use_multistage_eplb_load(
