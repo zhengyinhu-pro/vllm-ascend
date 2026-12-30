@@ -1,0 +1,571 @@
+--- a/vllm/config/ec_transfer.py
++++ b/vllm/config/ec_transfer.py
+@@ -100,8 +100,27 @@
+         return self.ec_connector is not None and self.ec_role in get_args(ECProducer)
+ 
+     @property
+     def is_ec_consumer(self) -> bool:
+         return self.ec_connector is not None and self.ec_role in get_args(ECConsumer)
+ 
++    @property
++    def skips_language_model(self) -> bool:
++        """Whether the language model must not be built on this instance.
++
++        A pure encoder (`ec_producer`) only produces encoder cache entries, so
++        the language model is never executed. Building it wastes device memory
++        and reading its checkpoint tensors wastes load time.
++        """
++        return self.ec_connector is not None and self.ec_role == "ec_producer"
++
++    @property
++    def skips_encoder(self) -> bool:
++        """Whether the multimodal encoder must not be built on this instance.
++
++        A pure consumer (`ec_consumer`) receives encoder cache entries from the
++        encoder instance, so its multimodal encoder is never executed.
++        """
++        return self.ec_connector is not None and self.ec_role == "ec_consumer"
++
+     def get_from_extra_config(self, key, default) -> Any:
+         return self.ec_connector_extra_config.get(key, default)
+--- a/vllm/model_executor/models/interfaces.py
++++ b/vllm/model_executor/models/interfaces.py
+@@ -140,12 +140,42 @@
+ 
+     _tower_model_names: list[str] = []
+     """
+     Set internally by `_mark_tower_model`.
+     """
+ 
++    _language_model_skipped: bool = False
++    """
++    Set internally by `_mark_language_model`: whether the language model was
++    replaced by a placeholder instead of being built.
++    """
++
++    _tower_model_skipped: bool = False
++    """
++    Set internally by `_mark_tower_model`: whether the multimodal encoder was
++    replaced by a placeholder instead of being built.
++    """
++
++    @property
++    def language_model_skipped(self) -> bool:
++        """Whether this instance runs without a language model.
++
++        True for `--mm-encoder-only` and for a pure EC producer, which only
++        produces encoder cache entries.
++        """
++        return self._language_model_skipped
++
++    @property
++    def tower_model_skipped(self) -> bool:
++        """Whether this instance runs without a multimodal encoder.
++
++        True for a pure EC consumer, which receives encoder cache entries from
++        the encoder instance.
++        """
++        return self._tower_model_skipped
++
+     _has_oov_mm_tokens: bool = False
+     """
+     In general, this should be set at init time by invoking
+     `configure_mm_token_handling` models & passing all potentially
+     OOV multimodal tokens.
+     """
+@@ -227,34 +257,40 @@
+     ):
+         """
+         Mark each child module that was assigned to this model during this context
+         as a language model component.
+ 
+         Language model components are automatically skipped in `--mm-encoder-only`
+-        mode.
++        mode and on a pure EC producer (`ec_role="ec_producer"`), which only
++        produces encoder cache entries and never executes the language model.
+ 
+         If `targets` is set, instead include descendants that are an instance
+         of `targets`, even if they aren't direct children.
+         """
+         from .utils import StageMissingLayer, collect_children, no_init_weights
+ 
+         mm_config = vllm_config.model_config.multimodal_config
++        ec_config = vllm_config.ec_transfer_config
++        skip_language_model = mm_config.mm_encoder_only or (
++            ec_config is not None and ec_config.skips_language_model
++        )
+ 
+         with collect_children(self, targets=targets) as children_names:  # noqa: SIM117
+             with (
+                 no_init_weights(
+                     self,
+                     lambda mod: StageMissingLayer("language_model", mod),
+                     targets=targets,
+                 )
+-                if mm_config.mm_encoder_only
++                if skip_language_model
+                 else nullcontext()
+             ):
+                 yield
+ 
+         self._language_model_names = children_names
++        self._language_model_skipped = skip_language_model
+ 
+     @contextmanager
+     def _mark_tower_model(
+         self,
+         vllm_config: "VllmConfig",
+         modalities: set[str] | str,
+@@ -263,13 +299,15 @@
+     ):
+         """
+         Mark each child module that was assigned to this model during this context
+         as a tower model component.
+ 
+         Tower model components are automatically skipped when `--limit-mm-per-prompt`
+-        is set to zero for all of their modalities.
++        is set to zero for all of their modalities, and on a pure EC consumer
++        (`ec_role="ec_consumer"`), which receives encoder cache entries from the
++        encoder instance and never executes the multimodal encoder.
+ 
+         If `targets` is set, instead include descendants that are an instance
+         of `targets`, even if they aren't direct children.
+         """
+         from .utils import StageMissingLayer, collect_children, no_init_weights
+ 
+@@ -279,26 +317,32 @@
+         if modalities == {"image", "video"}:
+             stage_name = "vision_tower"
+         else:
+             stage_name = "_".join([*modalities, "tower"])
+ 
+         mm_config = vllm_config.model_config.multimodal_config
++        ec_config = vllm_config.ec_transfer_config
++        skip_tower = (
++            all(mm_config.get_limit_per_prompt(m) == 0 for m in modalities)
++            or (ec_config is not None and ec_config.skips_encoder)
++        )
+ 
+         with collect_children(self, targets=targets) as children_names:  # noqa: SIM117
+             with (
+                 no_init_weights(
+                     self,
+                     lambda mod: StageMissingLayer(stage_name, mod),
+                     targets=targets,
+                 )
+-                if all(mm_config.get_limit_per_prompt(m) == 0 for m in modalities)
++                if skip_tower
+                 else nullcontext()
+             ):
+                 yield
+ 
+         self._tower_model_names = children_names
++        self._tower_model_skipped = skip_tower
+ 
+     @contextmanager
+     def _mark_composite_model(
+         self,
+         vllm_config: "VllmConfig",
+         *,
+--- a/vllm/model_executor/models/utils.py
++++ b/vllm/model_executor/models/utils.py
+@@ -701,12 +701,27 @@
+         raise RuntimeError(f"{self} should not be called")
+ 
+     def extra_repr(self) -> str:
+         return f"stage_name={self.stage_name!r}"
+ 
+ 
++def get_placeholder_module_prefixes(module: nn.Module) -> list[str]:
++    """Return the names of the submodules replaced by a placeholder.
++
++    A submodule is replaced by a `StageMissingLayer` when it is not used by this
++    instance, e.g. the language model under `--mm-encoder-only` or under an EC
++    producer/consumer role. The checkpoint tensors of these submodules are never
++    needed, so the weight loader can skip reading them.
++    """
++    return [
++        name
++        for name, submodule in module.named_modules()
++        if name and isinstance(submodule, StageMissingLayer)
++    ]
++
++
+ @contextmanager
+ def collect_children(
+     module: nn.Module,
+     *,
+     targets: type[nn.Module] | tuple[type[nn.Module], ...] | None = None,
+ ):
+--- a/vllm/model_executor/model_loader/default_loader.py
++++ b/vllm/model_executor/model_loader/default_loader.py
+@@ -1,13 +1,13 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import dataclasses
+ import glob
+ import os
+ import time
+-from collections.abc import Generator, Iterable
++from collections.abc import Callable, Generator, Iterable
+ from typing import cast
+ 
+ import torch
+ from torch import nn
+ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+ 
+@@ -71,12 +71,15 @@
+     counter_before_loading_weights: float = 0.0
+     counter_after_loading_weights: float = 0.0
+ 
+     def __init__(self, load_config: LoadConfig):
+         super().__init__(load_config)
+         self.local_expert_ids: set[int] | None = None
++        # Set by `_init_role_weight_filter`; returns True for checkpoint
++        # tensors that belong to a submodule which was not built.
++        self.weight_filter: Callable[[str], bool] | None = None
+ 
+         extra_config = load_config.model_loader_extra_config
+         if not isinstance(extra_config, dict):
+             raise ValueError(
+                 f"model_loader_extra_config must be a dict for load format "
+                 f"{load_config.load_format}, got {type(extra_config).__name__}"
+@@ -279,19 +282,21 @@
+                     weights_iterator = multi_thread_safetensors_weights_iterator(
+                         hf_weights_files,
+                         self.load_config.use_tqdm_on_load,
+                         max_workers=extra_config.get(
+                             "num_threads", self.DEFAULT_NUM_THREADS
+                         ),
++                        weight_filter=self.weight_filter,
+                     )
+                 else:
+                     weights_iterator = safetensors_weights_iterator(
+                         hf_weights_files,
+                         self.load_config.use_tqdm_on_load,
+                         self.load_config.safetensors_load_strategy,
+                         local_expert_ids=self.local_expert_ids,
++                        weight_filter=self.weight_filter,
+                         safetensors_prefetch_num_threads=(
+                             self.load_config.safetensors_prefetch_num_threads
+                         ),
+                         safetensors_prefetch_block_size=(
+                             self.load_config.safetensors_prefetch_block_size
+                         ),
+@@ -408,24 +413,60 @@
+                 ep_size,
+                 ep_rank,
+                 len(self.local_expert_ids),
+                 num_experts,
+             )
+ 
++    def _init_role_weight_filter(self, model: nn.Module) -> None:
++        """Skip the checkpoint tensors of submodules that were not built.
++
++        Some vLLM instances only need one part of a multimodal model: an EC
++        producer only runs the multimodal encoder and an EC consumer only runs
++        the language model (see `ECTransferConfig.skips_language_model` /
++        `skips_encoder`). The unused part is replaced by a `StageMissingLayer`
++        placeholder at init time; its tensors are therefore never needed, and
++        dropping them here avoids reading them from disk entirely.
++        """
++        from vllm.model_executor.models.utils import get_placeholder_module_prefixes
++
++        prefixes = tuple(
++            f"{name}." for name in get_placeholder_module_prefixes(model)
++        )
++        if not prefixes:
++            return
++
++        # Checkpoint names are matched in the model's own namespace, i.e. after
++        # applying `hf_to_vllm_mapper`.
++        mapper = getattr(model, "hf_to_vllm_mapper", None)
++
++        def weight_filter(name: str) -> bool:
++            mapped = mapper._map_name(name) if mapper is not None else name
++            if mapped is None:
++                return False
++            return mapped.startswith(prefixes)
++
++        self.weight_filter = weight_filter
++        logger.info(
++            "Only loading the weights of this instance's role: skipping "
++            "checkpoint tensors under %s",
++            ", ".join(prefixes),
++        )
++
+     @instrument(span_name="Load weights")
+     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
+         if model_config.quantization == "torchao":
+             quant_config = get_quant_config(model_config, self.load_config)
+             if (
+                 hasattr(quant_config, "is_checkpoint_torchao_serialized")
+                 and quant_config.is_checkpoint_torchao_serialized
+                 and torchao_version_at_least("0.15.0")
+             ):
+                 self.load_config.safetensors_load_strategy = "torchao"
+ 
+         self._init_ep_weight_filter(model_config)
++        self._init_role_weight_filter(model)
+ 
+         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+ 
+         self.counter_after_loading_weights = time.perf_counter()
+         logger.info_once(
+             "Loading weights took %.2f seconds",
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -839,22 +839,33 @@
+ 
+ def safetensors_weights_iterator(
+     hf_weights_files: list[str],
+     use_tqdm_on_load: bool,
+     safetensors_load_strategy: str | None = None,
+     local_expert_ids: set[int] | None = None,
++    weight_filter: Callable[[str], bool] | None = None,
+     *,
+     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+ ) -> Generator[tuple[str, torch.Tensor], None, None]:
+     """Iterate over the weights in the model safetensor files.
+ 
+     When *local_expert_ids* is provided, expert weights not belonging to
+     this rank are skipped **before** reading from disk, which drastically
+     reduces storage I/O for MoE models under EP.
++
++    When *weight_filter* is provided, weights it returns `True` for are skipped
++    **before** reading from disk as well. This is used to drop the tensors of
++    submodules that are not built on this instance (e.g. the language model on
++    an EC producer).
+     """
++    def skip_weight(name: str) -> bool:
++        if weight_filter is not None and weight_filter(name):
++            return True
++        return should_skip_weight(name, local_expert_ids)
++
+     loading_desc = "Loading safetensors checkpoint shards"
+     if safetensors_load_strategy == "eager":
+         loading_desc += " (eager)"
+ 
+     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
+ 
+@@ -912,12 +923,23 @@
+             "(%.2f GiB). This may cause out-of-memory errors.",
+             total_bytes / 1024**3,
+             ram_threshold_pct,
+             avail_bytes / 1024**3,
+         )
+ 
++    if weight_filter is not None and should_prefetch and (
++        safetensors_load_strategy != "prefetch"
++    ):
++        # Only a subset of the checkpoint is kept, so a blanket prefetch would
++        # read every shard from storage anyway.
++        logger.info_once(
++            "Auto-prefetch is disabled because only part of the checkpoint is "
++            "needed by this instance."
++        )
++        should_prefetch = False
++
+     if should_prefetch:
+         _prefetch_all_checkpoints(
+             sorted_files,
+             num_prefetch_threads=safetensors_prefetch_num_threads,
+             block_size=safetensors_prefetch_block_size,
+         )
+@@ -930,13 +952,13 @@
+         bar_format=_BAR_FORMAT,
+     ):
+         if safetensors_load_strategy == "eager":
+             with open(st_file, "rb") as f:
+                 state_dict = load(f.read())
+             for name, param in state_dict.items():
+-                if not should_skip_weight(name, local_expert_ids):
++                if not skip_weight(name):
+                     yield name, param
+         elif safetensors_load_strategy == "torchao":
+             # we can't load flattened torchao tensor subclasses directly into the model
+             # instead we reconstruct the subclasses here before returning
+             if not torchao_version_at_least("0.15.0"):
+                 raise ValueError(
+@@ -947,13 +969,13 @@
+                 unflatten_tensor_state_dict,
+             )
+ 
+             with safe_open(st_file, framework="pt") as f:
+                 state_dict = {}
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if skip_weight(name):
+                         continue
+                     state_dict[name] = f.get_tensor(name)
+ 
+                 # update with leftover tensor data from previous iteration, if any
+                 state_dict.update(leftover_state_dict)
+                 metadata = f.metadata()
+@@ -965,22 +987,23 @@
+                     unflatten_tensor_state_dict(state_dict, metadata)
+                 )
+             yield from unflattened_state_dict.items()
+         else:
+             with safe_open(st_file, framework="pt") as f:
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if skip_weight(name):
+                         continue
+                     param = f.get_tensor(name)
+                     yield name, param
+ 
+ 
+ def multi_thread_safetensors_weights_iterator(
+     hf_weights_files: list[str],
+     use_tqdm_on_load: bool,
+     max_workers: int = 4,
++    weight_filter: Callable[[str], bool] | None = None,
+ ) -> Generator[tuple[str, torch.Tensor], None, None]:
+     """Multi-Thread iterate over the weights in the model safetensor files."""
+ 
+     def _load_file(st_file: str):
+         result = load_file(st_file, device="cpu")
+         return result
+@@ -998,12 +1021,15 @@
+         )
+ 
+         for future in futures_iter:
+             state_dict = future.result()
+             del future
+             for key in list(state_dict):
++                if weight_filter is not None and weight_filter(key):
++                    state_dict.pop(key)
++                    continue
+                 yield key, state_dict.pop(key)
+ 
+ 
+ def runai_safetensors_weights_iterator(
+     hf_weights_files: list[str],
+     use_tqdm_on_load: bool,
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -3000,12 +3000,23 @@
+         should_time = bool(
+             self.observability_config
+             and self.observability_config.enable_mm_processor_stats
+             and scheduler_output.scheduled_encoder_inputs
+         )
+ 
++        if self._skips_mm_encoder():
++            raise RuntimeError(
++                "This instance was built without a multimodal encoder (for "
++                "example an EC consumer, which receives encoder cache entries "
++                f"from the encoder instance), but {len(mm_kwargs)} scheduled "
++                "multimodal input(s) are missing from the encoder cache. Make "
++                "sure the encoder instance (EC producer) processes the request "
++                "first so that it can share the encoder cache, or do not use "
++                "ec_role='ec_consumer' on this instance."
++            )
++
+         # Batch mm inputs as much as we can: if a request in the batch has
+         # multiple modalities or a different modality than the previous one,
+         # we process it separately to preserve item order.
+         # FIXME(ywang96): This is a hacky way to deal with multiple modalities
+         # in the same batch while still being able to benefit from batching
+         # multimodal inputs. The proper solution should be reordering the
+@@ -5803,14 +5814,13 @@
+             num_active_loras: Number of distinct active LoRAs to capture for.
+                 LoRA is activated when num_active_loras > 0.
+             profile_seq_lens: If provided, use this value for seq_lens instead
+                 of max_query_len. Used to profile attention workspace that
+                 scales with context length.
+         """
+-        mm_config = self.vllm_config.model_config.multimodal_config
+-        if mm_config and mm_config.mm_encoder_only:
++        if self._skips_language_model():
+             # The current dummy run only covers LM execution, so we can skip it.
+             # mm encoder dummy run may need to add in the future.
+             return torch.tensor([]), torch.tensor([])
+ 
+         assert (
+             cudagraph_runtime_mode is None
+@@ -6172,14 +6182,13 @@
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor:
+         # The dummy hidden states may contain special values,
+         # like `inf` or `nan`.
+         # To avoid breaking the sampler, we use a random tensor here instead.
+ 
+-        mm_config = self.vllm_config.model_config.multimodal_config
+-        if mm_config and mm_config.mm_encoder_only:
++        if self._skips_language_model():
+             # MM Encoder only model no need to run sampler.
+             return torch.tensor([])
+ 
+         hidden_states = torch.rand_like(hidden_states)
+ 
+         logits = self.model.compute_logits(hidden_states)
+@@ -6332,14 +6341,13 @@
+ 
+     @torch.inference_mode()
+     def _dummy_pooler_run(
+         self,
+         hidden_states: torch.Tensor,
+     ) -> PoolerOutput:
+-        mm_config = self.vllm_config.model_config.multimodal_config
+-        if mm_config and mm_config.mm_encoder_only:
++        if self._skips_language_model():
+             # MM Encoder only model not need to run pooler.
+             return torch.tensor([])
+ 
+         # Find the task that has the largest output for subsequent steps
+         supported_pooling_tasks = self.get_supported_pooling_tasks()
+ 
+@@ -6357,21 +6365,50 @@
+             output = self._dummy_pooler_run_task(hidden_states, task)
+             output_size[task] = sum(o.nbytes for o in output if o is not None)
+             del output  # Allow GC
+ 
+         max_task = max(output_size.items(), key=lambda x: x[1])[0]
+         return self._dummy_pooler_run_task(hidden_states, max_task)
++
++    def _skips_language_model(self) -> bool:
++        """Whether this instance runs without a language model.
++
++        True under `--mm-encoder-only`, and for a pure EC producer, which only
++        produces encoder cache entries and never executes the language model.
++        """
++        mm_config = self.vllm_config.model_config.multimodal_config
++        if mm_config is not None and mm_config.mm_encoder_only:
++            return True
++        return bool(getattr(self.model, "language_model_skipped", False))
++
++    def _skips_mm_encoder(self) -> bool:
++        """Whether this instance runs without a multimodal encoder.
++
++        True for a pure EC consumer, which receives encoder cache entries from
++        the encoder instance.
++        """
++        return bool(getattr(self.model, "tower_model_skipped", False))
+ 
+     def profile_run(self) -> None:
+         # Profile with multimodal encoder & encoder cache.
+         if self.supports_mm_inputs:
+             mm_config = self.model_config.multimodal_config
+             if mm_config is not None and mm_config.skip_mm_profiling:
+                 logger.info(
+                     "Skipping memory profiling for multimodal encoder and "
+                     "encoder cache."
++                )
++            elif self._skips_mm_encoder():
++                # There is no local encoder to profile (e.g. the encoder runs
++                # on the EC producer). The encoder cache is therefore not
++                # reserved up front; lower `--gpu-memory-utilization` if the
++                # received encoder cache needs that memory at runtime.
++                logger.info(
++                    "Skipping memory profiling for the multimodal encoder: it "
++                    "is served by the EC producer. The encoder cache is not "
++                    "reserved by this instance."
+                 )
+             else:
+                 mm_budget = self.mm_budget
+                 assert mm_budget is not None
+ 
+                 if (encoder_budget := mm_budget.get_encoder_budget()) > 0:
